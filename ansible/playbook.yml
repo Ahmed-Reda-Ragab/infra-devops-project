@@ -1,0 +1,76 @@
+---
+- name: Prepare K3s Cluster
+  hosts: all
+  become: true
+  user: ec2-user
+  gather_facts: true
+  
+  tasks:
+    - name: Update system packages
+      yum:
+        name: "*"
+        state: latest
+
+    - name: Install Docker
+      amazon-linux-extras:
+        name: docker
+        state: present
+    
+    - name: Start Docker
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ec2-user to docker group
+      user:
+        name: ec2-user
+        groups: docker
+        append: yes
+
+- name: Setup K3s Master
+  hosts: master
+  become: true
+  user: ec2-user
+  
+  tasks:
+    - name: Install K3s Master
+      shell: "curl -sfL https://get.k3s.io | sh -"
+      environment:
+        K3S_KUBECONFIG_MODE: "644"
+        INSTALL_K3S_EXEC: "--docker --disable traefik" 
+        # Using docker as runtime as requested, disabling traefik to use nginx ingress
+
+    - name: Get Node Token
+      slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: node_token
+
+    - name: Set Token Fact
+      set_fact:
+        k3s_token: "{{ node_token['content'] | b64decode | trim }}"
+      delegate_to: localhost
+
+- name: Setup K3s Workers
+  hosts: workers
+  become: true
+  user: ec2-user
+  
+  tasks:
+    - name: Install K3s Worker
+      shell: "curl -sfL https://get.k3s.io | K3S_URL=https://{{ hostvars[groups['master'][0]]['ansible_host'] }}:6443 K3S_TOKEN={{ hostvars[groups['master'][0]]['k3s_token'] }} sh -"
+      environment:
+        INSTALL_K3S_EXEC: "--docker"
+
+- name: Configure Local Access
+  hosts: localhost
+  connection: local
+  tasks:
+    - name: Copy Kubeconfig
+      command: "scp -o StrictHostKeyChecking=no -i ../terraform/k3s-key.pem ec2-user@{{ hostvars[groups['master'][0]]['ansible_host'] }}:/etc/rancher/k3s/k3s.yaml ./k3s_config"
+      
+    - name: Replace IP in kubeconfig
+      replace:
+        path: ./k3s_config
+        regexp: '127.0.0.1'
+        replace: "{{ hostvars[groups['master'][0]]['ansible_host'] }}"
